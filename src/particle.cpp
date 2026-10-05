@@ -120,6 +120,9 @@ bool Particle::create_secondary(
   bank.wgt_ww_born = wgt_ww_born();
   bank.n_split = n_split();
 
+  bank.geom_deriv_state = geometry_deriv_state()[0];
+
+
   local_secondary_bank().emplace_back(bank);
   return true;
 }
@@ -212,6 +215,9 @@ void Particle::from_source(const SourceSite* src)
 
   if (settings::temperature_field_on)
     temperature_field_bin() = FIELD_BIN_UNKNOWN;
+
+  if(src->geom_deriv_state.geometry_derivative_idx != C_NONE)
+    geometry_deriv_state()[0] = src->geom_deriv_state;
 }
 
 void Particle::event_calculate_xs()
@@ -329,9 +335,10 @@ TransportEvent Particle::event_advance()
   // Calculate the distance corresponding to the time cutoff
   // update geometric derivatives if the particle's trajectory
   // intersects a surface that is part of a geometry derivative computation
-  if (model::derivative_surface_indices.count(boundary().surface_index()) > 0) {
-    this->update_geometry_derivatives();
-  }
+  this->update_geometry_derivatives();
+  // if (model::derivative_surface_indices.count(boundary().surface_index()) > 0) {
+  //   this->update_geometry_derivatives();
+  // }
 
   double speed = this->speed();
   double time_cutoff = settings::time_cutoff[type().transport_index()];
