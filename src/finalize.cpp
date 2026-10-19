@@ -65,6 +65,9 @@ void free_memory()
   }
   // Settings are reset before this function is called. Always clear event
   // particles so that model-dependent caches are recreated on the next run.
+
+  // Settings may already have been reset by openmc_finalize. Always discard
+  // event particles so a later model cannot inherit their derivative states.
   free_event_queues();
 }
 
