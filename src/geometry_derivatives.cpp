@@ -4,6 +4,7 @@
 #include "openmc/cell.h"
 #include "openmc/container_util.h"
 #include "openmc/error.h"
+#include "openmc/message_passing.h"
 #include "openmc/settings.h"
 #include "openmc/simulation.h"
 #include "openmc/source.h"
@@ -52,6 +53,7 @@ GeometryDerivative::GeometryDerivative(pugi::xml_node node)
 
 void GeometryDerivative::init_results()
 {
+  n_realizations_ = 0;
   surface_parameter_map_.clear();
   tally_derivatives_ = {};
 
@@ -102,11 +104,10 @@ void GeometryDerivative::init_results()
     const auto [surface_id, param_idx] = key;
     const auto& surface = model::surfaces[model::surface_map.at(surface_id)];
     if (surface->geom_type() == GeometryType::XDG_SURFACE_MESH) {
-      XDGSurface* xdg_surface =
-        dynamic_cast<XDGSurface*>(surface.get());
-        xdg_surface->register_differentiable_parameter("all");
+      XDGSurface* xdg_surface = dynamic_cast<XDGSurface*>(surface.get());
+      xdg_surface->register_differentiable_parameter("all");
     } else {
-        surface->register_differentiable_parameter(param_idx);
+      surface->register_differentiable_parameter(param_idx);
     }
   }
 
@@ -114,21 +115,24 @@ void GeometryDerivative::init_results()
 
   int n_tally_bins = tally->results().shape(0) * tally->results().shape(1);
   tally_derivatives_ = tensor::Tensor<double>(
-    {static_cast<size_t>(n_params), static_cast<size_t>(n_tally_bins), 10});
+    {static_cast<size_t>(n_params), static_cast<size_t>(n_tally_bins), 5, 3});
 }
 
 void GeometryDerivative::reset()
 {
+  n_realizations_ = 0;
   if (tally_derivatives_.size() != 0) {
     tally_derivatives_.fill(0.0);
   }
 }
 
-void GeometryDerivative::score_tally(int tally_bin, double score, const GeometryDerivativeState& geom_deriv_state, const ParticleData& particle)
+void GeometryDerivative::score_tally(int tally_bin, double score,
+  const GeometryDerivativeState& geom_deriv_state, const ParticleData& particle)
 {
   double deriv = (geom_deriv_state.dj + geom_deriv_state.df) * score;
 
-  int32_t data_index = surface_parameter_map()[{geom_deriv_state.surface_id, geom_deriv_state.parameter_idx}];
+  int32_t data_index = surface_parameter_map()[{
+    geom_deriv_state.surface_id, geom_deriv_state.parameter_idx}];
   // std::cout
   // << "TALLY"
   // << "\t history: " << p.id()
@@ -144,15 +148,20 @@ void GeometryDerivative::score_tally(int tally_bin, double score, const Geometry
   // << "\t total: " << score * (gs.dj + gs.df)
   // << '\n';
 #pragma omp atomic
-  this->tally_derivatives()(data_index, tally_bin, 0) += deriv;
+  this->tally_derivatives()(data_index, tally_bin, 0, TallyResult::VALUE) +=
+    deriv;
 #pragma omp atomic
-  this->tally_derivatives()(data_index, tally_bin, 2) += score * geom_deriv_state.df;
+  this->tally_derivatives()(data_index, tally_bin, 1, TallyResult::VALUE) +=
+    score * geom_deriv_state.df;
 #pragma omp atomic
-  this->tally_derivatives()(data_index, tally_bin, 4) += score * geom_deriv_state.dj;
+  this->tally_derivatives()(data_index, tally_bin, 2, TallyResult::VALUE) +=
+    score * geom_deriv_state.dj;
 #pragma omp atomic
-  this->tally_derivatives()(data_index, tally_bin, 6) += geom_deriv_state.df;
+  this->tally_derivatives()(data_index, tally_bin, 3, TallyResult::VALUE) +=
+    geom_deriv_state.df;
 #pragma omp atomic
-  this->tally_derivatives()(data_index, tally_bin, 8) += geom_deriv_state.dj;
+  this->tally_derivatives()(data_index, tally_bin, 4, TallyResult::VALUE) +=
+    geom_deriv_state.dj;
 }
 
 void GeometryDerivative::accumulate()
@@ -169,18 +178,53 @@ void GeometryDerivative::accumulate()
     norm = 1.0;
   }
 
-  for (int i = 0; i < tally_derivatives_.shape(0); ++i) {
-    for (int j = 0; j < tally_derivatives_.shape(1); ++j) {
-      tally_derivatives_(i, j, 1) += tally_derivatives_(i, j, 0) * norm;
-      tally_derivatives_(i, j, 0) = 0.0;
-      tally_derivatives_(i, j, 3) += tally_derivatives_(i, j, 2) * norm;
-      tally_derivatives_(i, j, 2) = 0.0;
-      tally_derivatives_(i, j, 5) += tally_derivatives_(i, j, 4) * norm;
-      tally_derivatives_(i, j, 4) = 0.0;
-      tally_derivatives_(i, j, 7) += tally_derivatives_(i, j, 6) * norm;
-      tally_derivatives_(i, j, 6) = 0.0;
-      tally_derivatives_(i, j, 9) += tally_derivatives_(i, j, 8) * norm;
-      tally_derivatives_(i, j, 8) = 0.0;
+  // A realization is a complete batch when reduced, or a rank's batch
+  // otherwise. Reduce scores before squaring only in the former case.
+  n_realizations_ += settings::reduce_tallies ? 1 : mpi::n_procs;
+  auto value_view = tally_derivatives_.slice(
+    tensor::all, tensor::all, tensor::all, TallyResult::VALUE);
+  tensor::Tensor<double> values(value_view);
+  value_view = 0.0;
+#ifdef OPENMC_MPI
+  if (settings::reduce_tallies && mpi::n_procs > 1) {
+    tensor::Tensor<double> reduced(values.shape());
+    mpi::reduce(
+      values.data(), reduced.data(), values.size(), MPI_SUM, 0, mpi::intracomm);
+    values = std::move(reduced);
+  }
+#endif
+
+  tensor::Tensor<double> moments({values.shape(0), values.shape(1),
+    values.shape(2), static_cast<size_t>(TallyResult::SUM_SQ) + 1});
+  for (int i = 0; i < values.shape(0); ++i) {
+    for (int j = 0; j < values.shape(1); ++j) {
+      for (int k = 0; k < values.shape(2); ++k) {
+        double val = values(i, j, k) * norm;
+        moments(i, j, k, TallyResult::SUM) = val;
+        moments(i, j, k, TallyResult::SUM_SQ) = val * val;
+      }
+    }
+  }
+#ifdef OPENMC_MPI
+  if (!settings::reduce_tallies && mpi::n_procs > 1) {
+    // Pool rank-batch moments for library access; these results are not
+    // included in the ordinary tally reduction at statepoint writing.
+    tensor::Tensor<double> reduced(moments.shape());
+    mpi::reduce(moments.data(), reduced.data(), moments.size(), MPI_SUM, 0,
+      mpi::intracomm);
+    moments = std::move(reduced);
+  }
+#endif
+  if (mpi::master) {
+    for (int i = 0; i < values.shape(0); ++i) {
+      for (int j = 0; j < values.shape(1); ++j) {
+        for (int k = 0; k < values.shape(2); ++k) {
+          tally_derivatives_(i, j, k, TallyResult::SUM) +=
+            moments(i, j, k, TallyResult::SUM);
+          tally_derivatives_(i, j, k, TallyResult::SUM_SQ) +=
+            moments(i, j, k, TallyResult::SUM_SQ);
+        }
+      }
     }
   }
 }
@@ -233,24 +277,31 @@ void tally_geometry_derivative(int32_t geometry_deriv_idx, int64_t score_bin,
   // << "\t total: " << score * (gs.dj + gs.df)
   // << '\n';
 #pragma omp atomic
-  geom_deriv->tally_derivatives()(data_index, score_bin, 0) += deriv;
+  geom_deriv->tally_derivatives()(
+    data_index, score_bin, 0, TallyResult::VALUE) += deriv;
 #pragma omp atomic
-  geom_deriv->tally_derivatives()(data_index, score_bin, 2) += score * gs.df;
+  geom_deriv->tally_derivatives()(
+    data_index, score_bin, 1, TallyResult::VALUE) += score * gs.df;
 #pragma omp atomic
-  geom_deriv->tally_derivatives()(data_index, score_bin, 4) += score * gs.dj;
+  geom_deriv->tally_derivatives()(
+    data_index, score_bin, 2, TallyResult::VALUE) += score * gs.dj;
 #pragma omp atomic
-  geom_deriv->tally_derivatives()(data_index, score_bin, 6) += gs.df;
+  geom_deriv->tally_derivatives()(
+    data_index, score_bin, 3, TallyResult::VALUE) += gs.df;
 #pragma omp atomic
-  geom_deriv->tally_derivatives()(data_index, score_bin, 8) += gs.dj;
+  geom_deriv->tally_derivatives()(
+    data_index, score_bin, 4, TallyResult::VALUE) += gs.dj;
 }
 
 void tally_geometry_derivatives(
   Particle& p, int32_t tally_id, int64_t score_bin, double score)
 {
   for (const auto& geom_deriv : model::geometry_derivatives) {
-    if (geom_deriv->tally_id() != tally_id) continue;
+    if (geom_deriv->tally_id() != tally_id)
+      continue;
     for (const auto& gds : p.geometry_deriv_state()) {
-      if (geom_deriv->surface_parameter_map().count({gds.surface_id, gds.parameter_idx})) {
+      if (geom_deriv->surface_parameter_map().count(
+            {gds.surface_id, gds.parameter_idx})) {
         geom_deriv->score_tally(score_bin, score, gds, p);
       }
     }
@@ -269,7 +320,11 @@ void tally_geometry_derivatives(
 void accumulate_geometry_derivatives()
 {
   for (const auto& geom_deriv : model::geometry_derivatives) {
-    geom_deriv->accumulate();
+    const auto& tally =
+      model::tallies[model::tally_map.at(geom_deriv->tally_id())];
+    if (tally->active_) {
+      geom_deriv->accumulate();
+    }
   }
 }
 
@@ -323,6 +378,17 @@ extern "C" int openmc_geometry_derivative_get_id(int32_t index, int32_t* id)
     return OPENMC_E_OUT_OF_BOUNDS;
 
   *id = deriv->id();
+  return 0;
+}
+
+extern "C" int openmc_geometry_derivative_get_n_realizations(
+  int32_t index, int32_t* n)
+{
+  auto* deriv = get_geometry_derivative(index);
+  if (!deriv)
+    return OPENMC_E_OUT_OF_BOUNDS;
+
+  *n = deriv->n_realizations();
   return 0;
 }
 
@@ -385,6 +451,7 @@ extern "C" int openmc_geometry_derivative_results(
   shape[0] = s[0];
   shape[1] = s[1];
   shape[2] = s[2];
+  shape[3] = s[3];
   return 0;
 }
 

@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from ctypes import c_char_p, c_double, c_int, c_int32, c_size_t, POINTER
 from weakref import WeakValueDictionary
 
+import numpy as np
 from numpy.ctypeslib import as_array
 
 from openmc.exceptions import AllocationError, InvalidIDError
@@ -23,6 +24,10 @@ _dll.openmc_geometry_derivative_get_id.argtypes = [
     c_int32, POINTER(c_int32)]
 _dll.openmc_geometry_derivative_get_id.restype = c_int
 _dll.openmc_geometry_derivative_get_id.errcheck = _error_handler
+_dll.openmc_geometry_derivative_get_n_realizations.argtypes = [
+    c_int32, POINTER(c_int32)]
+_dll.openmc_geometry_derivative_get_n_realizations.restype = c_int
+_dll.openmc_geometry_derivative_get_n_realizations.errcheck = _error_handler
 _dll.openmc_geometry_derivative_get_tally_id.argtypes = [
     c_int32, POINTER(c_int32)]
 _dll.openmc_geometry_derivative_get_tally_id.restype = c_int
@@ -36,7 +41,7 @@ _dll.openmc_geometry_derivative_get_surface_parameters.argtypes = [
 _dll.openmc_geometry_derivative_get_surface_parameters.restype = c_int
 _dll.openmc_geometry_derivative_get_surface_parameters.errcheck = _error_handler
 _dll.openmc_geometry_derivative_results.argtypes = [
-    c_int32, POINTER(POINTER(c_double)), POINTER(c_size_t*3)]
+    c_int32, POINTER(POINTER(c_double)), POINTER(c_size_t*4)]
 _dll.openmc_geometry_derivative_results.restype = c_int
 _dll.openmc_geometry_derivative_results.errcheck = _error_handler
 _dll.openmc_geometry_derivative_reset.argtypes = [c_int32]
@@ -67,10 +72,22 @@ class GeometryDerivative(_FortranObjectWithID):
         ID of the geometry derivative.
     mean : numpy.ndarray
         Batch-averaged geometry derivative results.
+    num_realizations : int
+        Number of accumulated realizations since the last reset. A realization
+        is one batch, or one rank's batch when tally reduction is disabled.
+    rel_err : numpy.ndarray
+        Standard error divided by the absolute mean total derivative. NaN for
+        bins with zero mean, including bins with no scores.
     results : numpy.ndarray
-        Raw geometry derivative results. The last axis stores the current
-        batch accumulator and accumulated sum for the total derivative,
-        attenuation contribution, Jacobian contribution, df, and dj.
+        Raw results with axes for geometric parameter, flattened tally bin,
+        component, and statistic. Components are the total derivative,
+        attenuation contribution, Jacobian contribution, df, and dj. Statistics
+        are the current batch accumulator, sum, and sum of squares. Under MPI,
+        accumulated statistics are available on the master rank, including
+        when tally reduction is disabled.
+    std_dev : numpy.ndarray
+        Standard error of the mean total derivative. Infinite when fewer than
+        two realizations have been accumulated.
     surface_ids : list of int
         IDs of the surfaces, in input order.
     surface_parameters : dict of int to list of str
@@ -135,28 +152,52 @@ class GeometryDerivative(_FortranObjectWithID):
     @property
     def results(self):
         data = POINTER(c_double)()
-        shape = (c_size_t*3)()
+        shape = (c_size_t*4)()
         _dll.openmc_geometry_derivative_results(self._index, data, shape)
         return as_array(data, tuple(shape))
 
     @property
     def dJ(self):
         """Return the dJ component of the geometry derivative results."""
-        return self.results[:, :, 5]
+        return self.results[:, :, 2, 1]
 
     @property
     def datt(self):
         """Return the datt component of the geometry derivative results."""
-        return self.results[:, :, 3]
+        return self.results[:, :, 1, 1]
 
     @property
     def mean(self):
-        n = self.tally.num_realizations
-        sum_ = self.results[:, :, 1]
+        n = self.num_realizations
+        sum_ = self.results[:, :, 0, 1]
         if n > 0:
             return sum_ / n
         else:
             return sum_.copy()
+
+    @property
+    def num_realizations(self):
+        n = c_int32()
+        _dll.openmc_geometry_derivative_get_n_realizations(self._index, n)
+        return n.value
+
+    @property
+    def std_dev(self):
+        results = self.results
+        n = self.num_realizations
+        if n < 2:
+            return np.full(results.shape[:2], np.inf)
+
+        mean = results[:, :, 0, 1] / n
+        variance = (results[:, :, 0, 2] / n - mean**2) / (n - 1)
+        # Roundoff can produce a small negative variance for constant samples.
+        return np.sqrt(np.maximum(variance, 0.0))
+
+    @property
+    def rel_err(self):
+        mean = self.mean
+        return np.divide(self.std_dev, np.abs(mean),
+                         out=np.full(mean.shape, np.nan), where=mean != 0.0)
 
     def reset(self):
         """Reset geometry derivative results."""

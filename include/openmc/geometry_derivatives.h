@@ -43,6 +43,7 @@ public:
   // Accessors
   int32_t id() const { return id_; }
   int32_t tally_id() const { return tally_id_; }
+  int32_t n_realizations() const { return n_realizations_; }
   const auto& surface_ids() const { return surface_ids_; }
   const auto& surface_parameters() const { return surface_parameters_; }
 
@@ -51,36 +52,36 @@ public:
   const auto& surface_parameter_map() const { return surface_parameter_map_; }
   auto& surface_parameter_map() { return surface_parameter_map_; }
 
-  void score_tally(int tally_bin, double score, const GeometryDerivativeState& geom_deriv_state, const ParticleData& particle);
+  void score_tally(int tally_bin, double score,
+    const GeometryDerivativeState& geom_deriv_state,
+    const ParticleData& particle);
 
   void accumulate();
 
 private:
   int32_t id_;
   int32_t tally_id_;
+  int32_t n_realizations_ {0};
   vector<int32_t> surface_ids_;
   vector<std::string> surface_parameters_;
-
 
   //! Type alias and custom hash function for surface-parameter pair
   using SurfaceParameterPair = std::pair<int, int>;
   struct SurfaceParameterPairHash {
-    std::size_t operator()(const SurfaceParameterPair& pair) const {
+    std::size_t operator()(const SurfaceParameterPair& pair) const
+    {
       return std::hash<int>()(pair.first) ^ std::hash<int>()(pair.second);
     }
   };
 
   //! Map surface IDs and parameter indices to flattened result indices.
   //! The first key is the surface ID and the second key is the parameter index.
-  std::unordered_map<SurfaceParameterPair, int32_t, SurfaceParameterPairHash> surface_parameter_map_;
+  std::unordered_map<SurfaceParameterPair, int32_t, SurfaceParameterPairHash>
+    surface_parameter_map_;
 
-  //! Results of the tally derivative with respsect to various geometric
-  //! parameters. The first dimension of the array is for geometric parameter
-  //! indices. The second dimension is the flattened tally bin index. The
-  //! third dimension is the tally for the current batch of the tally derivative
-  //! with respect to the corresponding tally bin and geometric parameter for
-  //! the current batch. The fourth dimension is the final result with
-  //! accumulation after each batch.
+  //! Results indexed by geometric parameter, flattened tally bin, component,
+  //! and TallyResult (VALUE, SUM, SUM_SQ). Components are the total derivative,
+  //! attenuation contribution, Jacobian contribution, df, and dj.
   tensor::Tensor<double> tally_derivatives_;
 };
 
@@ -90,13 +91,14 @@ extern "C" {
 
 int openmc_get_geometry_derivative_index(int32_t id, int32_t* index);
 int openmc_geometry_derivative_get_id(int32_t index, int32_t* id);
+int openmc_geometry_derivative_get_n_realizations(int32_t index, int32_t* n);
 int openmc_geometry_derivative_get_tally_id(int32_t index, int32_t* id);
 int openmc_geometry_derivative_get_surface_ids(
   int32_t index, const int32_t** ids, size_t* n);
 int openmc_geometry_derivative_get_surface_parameters(
   int32_t index, int32_t surface_id, const char** parameters);
 int openmc_geometry_derivative_results(
-  int32_t index, double** results, size_t* shape);
+  int32_t index, double** results, size_t shape[4]);
 int openmc_geometry_derivative_reset(int32_t index);
 size_t openmc_geometry_derivatives_size();
 }

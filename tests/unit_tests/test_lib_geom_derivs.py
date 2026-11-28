@@ -66,16 +66,37 @@ def test_geometry_derivative_results_and_reset(mpi_intracomm, parameters):
         assert deriv.surface_ids == [surface.id]
         assert deriv.tally is openmc.lib.tallies[tally.id]
 
-        openmc.lib.run(output=False)
+        openmc.lib.simulation_init()
+        batch_scores = []
+        previous_sum = deriv.results[..., 1].copy()
+        try:
+            for _ in openmc.lib.iter_batches():
+                current_sum = deriv.results[..., 1].copy()
+                batch_scores.append(current_sum - previous_sum)
+                previous_sum = current_sum
+        finally:
+            openmc.lib.simulation_finalize()
+        if mpi_intracomm is None or mpi_intracomm.rank == 0:
+            batch_scores = np.array(batch_scores)
+            np.testing.assert_allclose(
+                deriv.results[..., 2], (batch_scores**2).sum(axis=0))
+            np.testing.assert_allclose(
+                deriv.std_dev, batch_scores[:, :, :, 0].std(axis=0, ddof=1)
+                / np.sqrt(len(batch_scores)), atol=1e-14)
 
         assert deriv.surface_parameters == {
             surface.id: list(geom_deriv.surface_parameters[surface])}
-        assert deriv.results.shape == (len(parameters), 1, 10)
+        assert deriv.results.shape == (len(parameters), 1, 5, 3)
         assert deriv.mean.shape == (len(parameters), 1)
         assert np.all(np.isfinite(deriv.results))
-        assert np.any(deriv.mean != 0.0)
+        assert deriv.num_realizations == model.settings.batches
+        if mpi_intracomm is None or mpi_intracomm.rank == 0:
+            assert np.any(deriv.mean != 0.0)
+            assert np.all(np.isfinite(deriv.std_dev))
 
         deriv.reset()
+        assert deriv.num_realizations == 0
+        assert np.all(np.isinf(deriv.std_dev))
         assert np.all(deriv.results == 0.0)
 
         openmc.lib.run(output=False)
@@ -125,18 +146,144 @@ def test_multiple_surfaces(sphere_model, mpi_intracomm, event_based,
 
         openmc.lib.run(output=False)
 
-        assert derivative.results.shape == (4, 8, 10)
+        assert derivative.results.shape == (4, 8, 5, 3)
         assert np.all(np.isfinite(derivative.results))
         for i, ((_, params), single) in enumerate(
                 zip(parameters, separate)):
             reference = openmc.lib.geometry_derivatives[single.id]
             np.testing.assert_allclose(
                 derivative.results[2*i:2*i + 2], reference.results)
-            assert np.any(reference.mean[params.index('r')] != 0.0)
+            if mpi_intracomm is None or mpi_intracomm.rank == 0:
+                assert np.any(reference.mean[params.index('r')] != 0.0)
 
         derivative.reset()
         assert np.all(derivative.results == 0.0)
-        assert np.any(reference.mean != 0.0)
+        if mpi_intracomm is None or mpi_intracomm.rank == 0:
+            assert np.any(reference.mean != 0.0)
         openmc.lib.reset()
         assert all(np.all(d.results == 0.0)
                    for d in openmc.lib.geometry_derivatives.values())
+
+
+@pytest.mark.parametrize('reduce_tallies', [True, False])
+def test_geometry_derivative_statistics(mpi_intracomm, reduce_tallies):
+    """Known batch scores exercise normalization, moments, MPI, and resets."""
+    surface = openmc.Sphere(r=1.0, boundary_type='vacuum')
+    # Collision tallies in void receive no transport scores. Inject known raw
+    # batch values to test accumulation independently of derivative scoring.
+    model = openmc.Model(geometry=openmc.Geometry([
+        openmc.Cell(region=-surface)]))
+    tally = openmc.Tally(scores=['flux', 'total'], estimator='collision')
+    model.tallies = [tally]
+    geom_deriv = openmc.GeometricDerivative(tally, {surface: ['r', 'x0']})
+    model.geometry_derivatives = [geom_deriv]
+    model.settings.run_mode = 'fixed source'
+    model.settings.batches = 4
+    model.settings.particles = 8
+    model.settings.source = openmc.IndependentSource(
+        space=openmc.stats.Point(), strength=7.0)
+    model.settings.output = {'summary': False, 'tallies': False}
+    model.settings.statepoint = {'batches': []}
+    model.settings.no_reduce = not reduce_tallies
+    size = 1 if mpi_intracomm is None else mpi_intracomm.size
+    rank = 0 if mpi_intracomm is None else mpi_intracomm.rank
+
+    # Include zero-mean, constant-zero, and constant-nonzero derivative bins.
+    samples = np.array([[[-2., 0.], [3., 1.]],
+                        [[0., 0.], [3., 2.]],
+                        [[2., 0.], [3., 6.]]])
+    scale = np.arange(1., 6.)
+    with openmc.lib.TemporarySession(
+        model, intracomm=mpi_intracomm, output=False
+    ):
+        openmc.lib.simulation_init()
+        try:
+            deriv = openmc.lib.geometry_derivatives[geom_deriv.id]
+            assert deriv.num_realizations == 0
+            assert np.all(np.isinf(deriv.std_dev))
+            assert np.all(np.isnan(deriv.rel_err))
+            all_samples = []
+            for sample in samples:
+                local_sample = sample * (rank + 1)
+                deriv.results[..., 0] = (
+                    local_sample[..., None] * scale
+                    * (model.settings.particles // size) / 7.0)
+                openmc.lib.next_batch()
+                if reduce_tallies:
+                    all_samples.append(sample * (size + 1) / 2)
+                else:
+                    all_samples.extend(sample * (r + 1) for r in range(size))
+                expected = np.array(all_samples)
+                assert deriv.num_realizations == len(expected)
+                assert np.all(deriv.results[..., 0] == 0.)
+                if rank == 0:
+                    expected_mean = expected.mean(axis=0)
+                    np.testing.assert_allclose(deriv.mean, expected_mean)
+                    np.testing.assert_allclose(
+                        deriv.results[..., 2],
+                        ((expected[..., None] * scale)**2).sum(axis=0))
+                    if len(expected) > 1:
+                        expected_std_dev = (
+                            expected.std(axis=0, ddof=1) / np.sqrt(len(expected)))
+                        np.testing.assert_allclose(
+                            deriv.std_dev, expected_std_dev)
+                        nonzero = expected_mean != 0.0
+                        np.testing.assert_allclose(
+                            deriv.rel_err[nonzero],
+                            expected_std_dev[nonzero]
+                            / np.abs(expected_mean[nonzero]))
+                    else:
+                        assert np.all(np.isinf(deriv.std_dev))
+                        assert np.all(np.isinf(
+                            deriv.rel_err[expected_mean != 0.0]))
+                    assert np.all(np.isnan(
+                        deriv.rel_err[expected_mean == 0.0]))
+
+            # Reset the derivative alone and verify its next realization uses
+            # a fresh count even though the parent tally retains its history.
+            deriv.reset()
+            assert deriv.num_realizations == 0
+            assert np.all(deriv.results == 0.)
+            assert np.all(np.isinf(deriv.std_dev))
+            assert np.all(np.isnan(deriv.rel_err))
+            openmc.lib.next_batch()
+            assert deriv.num_realizations == (1 if reduce_tallies else size)
+            assert deriv.tally.num_realizations > deriv.num_realizations
+            assert np.all(deriv.mean == 0.)
+        finally:
+            openmc.lib.simulation_finalize()
+        openmc.lib.reset()
+        assert deriv.num_realizations == 0
+        assert np.all(deriv.results == 0.)
+
+
+def test_geometry_derivative_inactive_batches(sphere_model, mpi_intracomm):
+    model = deepcopy(sphere_model)
+    model.settings.run_mode = 'eigenvalue'
+    model.settings.inactive = 2
+    model.settings.batches = 5
+    model.settings.generations_per_batch = 2
+    model.settings.output = {'summary': False}
+    surface, = model.geometry.get_all_surfaces().values()
+    surface.r = 10.0
+    model.materials[0].set_density('g/cm3', 10.0)
+    tally = openmc.Tally(scores=['flux'], estimator='collision')
+    model.tallies = [tally]
+    geom_deriv = openmc.GeometricDerivative(tally, {surface: ['r']})
+    model.geometry_derivatives = [geom_deriv]
+
+    with openmc.lib.TemporarySession(
+        model, intracomm=mpi_intracomm, output=False
+    ):
+        openmc.lib.simulation_init()
+        try:
+            deriv = openmc.lib.geometry_derivatives[geom_deriv.id]
+            for batch, _ in enumerate(openmc.lib.iter_batches(), start=1):
+                expected = max(0, batch - model.settings.inactive)
+                assert deriv.num_realizations == expected
+                assert deriv.num_realizations == deriv.tally.num_realizations
+                if expected == 0:
+                    assert np.all(deriv.results == 0.)
+                    assert np.all(np.isinf(deriv.std_dev))
+        finally:
+            openmc.lib.simulation_finalize()
