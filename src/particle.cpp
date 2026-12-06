@@ -377,11 +377,9 @@ TransportEvent Particle::event_advance()
   if (temperature_field_crossing) {
     sqrtkT_last() = sqrtkT();
     temperature_field_bin() = next_temperature_field_bin;
-#ifdef OPENMC_DAGMC_ENABLED
     // A mesh-only stop truncates the ray; geometry crossings manage history.
     if (event == TransportEvent::NONE)
-      history().reset();
-#endif
+      reset_cad_state();
   }
 
   return event;
