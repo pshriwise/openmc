@@ -24,6 +24,7 @@
 #include "openmc/physics.h"
 #include "openmc/physics_mg.h"
 #include "openmc/random_lcg.h"
+#include "openmc/ray_surface_hits.h"
 #include "openmc/settings.h"
 #include "openmc/simulation.h"
 #include "openmc/source.h"
@@ -287,6 +288,8 @@ void Particle::event_calculate_xs()
 
 TransportEvent Particle::event_advance()
 {
+  if (ray_surface_hits_enabled)
+    begin_ray_surface_hits();
   // Find the distance to the nearest geometry boundary
   boundary() = distance_to_boundary(*this);
 
@@ -340,6 +343,8 @@ TransportEvent Particle::event_advance()
   }
 
   // Advance particle in space and time
+  if (ray_surface_hits_enabled)
+    write_ray_surface_hits(*this, distance, event);
   this->move_distance(distance);
   double dt = distance / speed;
   this->time() += dt;

@@ -389,6 +389,7 @@ list(APPEND libopenmc_SOURCES
   src/random_ray/moment_matrix.cpp
   src/random_ray/source_region.cpp
   src/ray.cpp
+  src/ray_surface_hits.cpp
   src/reaction.cpp
   src/reaction_product.cpp
   src/scattdata.cpp

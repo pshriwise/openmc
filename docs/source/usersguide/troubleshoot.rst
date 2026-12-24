@@ -127,6 +127,47 @@ output after a geometry debug run to see how many checks were performed in each
 cell, and then adjust the number of starting particles or starting source
 distributions accordingly to achieve good coverage.
 
+Recording DAGMC Ray Queries
+***************************
+
+Set the ``OPENMC_RAY_SURFACE_HITS`` environment variable to an output CSV path
+to record every DAGMC mesh ray query made during particle transport::
+
+    OPENMC_RAY_SURFACE_HITS=rays_surface_hits.csv openmc
+
+The log includes all primary and secondary particles, independently of the
+``max_tracks`` limit and HDF5 track output. A query is recorded even when a
+collision stops the particle before the returned mesh surface. Queries used
+internally for point containment or plotting are outside this transport log.
+
+Each row identifies the batch, generation, particle, track, segment and cast.
+Track, segment and cast indices start at zero. It includes the mesh-local ray
+origin and unit direction, energy in eV, statistical weight, cell and material
+IDs, the incoming OpenMC surface ID, and both the original mesh surface ID and
+the OpenMC surface ID. Distances are in cm. The ``t_hit`` column is the mesh
+query's intersection distance; intersection coordinates can be reconstructed
+as ``origin + t_hit * direction``. For misses, both surface IDs are ``-1`` and
+``t_hit`` is ``inf``.
+
+The ``travel_distance`` column records the distance actually traveled and
+``event`` identifies a collision, surface crossing or cutoff. The
+``boundary_surface_id`` is the nearest OpenMC geometry boundary, which can
+belong to a parent cell containing the mesh. It is a candidate boundary when
+the event is a collision. These columns distinguish a mesh intersection from
+the physical event that ends the flight, including reflection at a parent
+cell's boundary. A missing material or incoming surface is represented by
+``-1``. ``particle_type`` contains the particle's PDG number.
+
+When a mesh surface and a parent boundary are coincident within OpenMC's
+geometry tolerance, the parent boundary takes priority. In these cases,
+``travel_distance`` can be slightly larger than the raw mesh ``t_hit``.
+
+Logging does not change the random number stream. Floating-point values are
+written with 17 significant digits. OpenMP threads share a synchronized file;
+rows from different histories can be interleaved. MPI runs write one file per
+rank, with ``_p<rank>`` inserted before the filename extension. Existing files
+are never overwritten. Logging is disabled when the variable is unset.
+
 Depletion
 *********
 

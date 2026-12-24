@@ -11,6 +11,7 @@
 #include "openmc/geometry_aux.h"
 #include "openmc/hdf5_interface.h"
 #include "openmc/material.h"
+#include "openmc/ray_surface_hits.h"
 #include "openmc/settings.h"
 #include "openmc/string_utils.h"
 
@@ -852,6 +853,17 @@ std::pair<double, int32_t> DAGCell::distance(
   double dir[3] = {u.x, u.y, u.z};
   MB_CHK_ERR_CONT(
     dagmc_ptr_->ray_fire(vol, pnt, dir, hit_surf, dist, &p->history()));
+  if (ray_surface_hits_enabled) {
+    record_ray_surface_hit(r, u, id_, dagmc_ptr_->id_by_index(3, dag_index_),
+      hit_surf == 0 ? -1
+                    : model::surfaces[dag_univ->surf_idx_offset_ +
+                                      dagmc_ptr_->index_by_handle(hit_surf) - 1]
+                        ->id_,
+      hit_surf == 0
+        ? -1
+        : dagmc_ptr_->id_by_index(2, dagmc_ptr_->index_by_handle(hit_surf)),
+      dist);
+  }
   if (hit_surf != 0) {
     surf_idx =
       dag_univ->surf_idx_offset_ + dagmc_ptr_->index_by_handle(hit_surf);

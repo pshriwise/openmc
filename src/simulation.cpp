@@ -18,6 +18,7 @@
 #include "openmc/photon.h"
 #include "openmc/random_lcg.h"
 #include "openmc/random_ray/flat_source_domain.h"
+#include "openmc/ray_surface_hits.h"
 #include "openmc/settings.h"
 #include "openmc/source.h"
 #include "openmc/state_point.h"
@@ -95,6 +96,7 @@ int openmc_simulation_init()
   allocate_banks();
 
   // Create track file if needed
+  open_ray_surface_hits();
   if (!settings::track_identifiers.empty() || settings::write_all_tracks) {
     open_track_file();
   }
@@ -188,6 +190,7 @@ int openmc_simulation_finalize()
   }
 
   // Close track file if open
+  close_ray_surface_hits();
   if (!settings::track_identifiers.empty() || settings::write_all_tracks) {
     close_track_file();
   }
